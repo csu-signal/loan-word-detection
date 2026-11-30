@@ -1,0 +1,13 @@
+language_pair,split,setting,precision,recall,f1_score,support
+Czech-English,alldata,zero_shot,0.38,0.14,0.21,21.0
+Czech-English,alldata,retrained,0.38,0.14,0.21,21.0
+Czech-English,balanced,zero_shot,0.96,1.0,0.98,22.0
+Czech-English,balanced,retrained,0.96,1.0,0.98,22.0
+Czech-English,realdist,zero_shot,0.56,0.24,0.33,21.0
+Czech-English,realdist,retrained,0.56,0.24,0.33,21.0
+Czech-German,alldata,zero_shot,0.44,0.27,0.33,30.0
+Czech-German,alldata,retrained,0.42,0.27,0.33,30.0
+Czech-German,balanced,zero_shot,0.94,0.94,0.94,31.0
+Czech-German,balanced,retrained,0.94,0.94,0.94,31.0
+Czech-German,realdist,zero_shot,0.8,0.4,0.53,30.0
+Czech-German,realdist,retrained,0.75,0.4,0.52,30.0
