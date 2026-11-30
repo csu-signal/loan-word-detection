@@ -1,0 +1,5 @@
+all_language_evaluate,train_evaluate_pair,language_pair,class,precision,recall,f1_score,support,acc
+False,False,Czech-German,0,0.94,0.99,0.96,273.0,
+False,False,Czech-German,1,0.75,0.4,0.52,30.0,0.93
+False,False,Czech-English,0,0.92,0.98,0.95,196.0,
+False,False,Czech-English,1,0.56,0.24,0.33,21.0,0.91
