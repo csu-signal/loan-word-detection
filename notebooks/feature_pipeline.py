@@ -63,7 +63,8 @@ SEMANTIC_MODELS = {
     "xlmr":   {"hf": "FacebookAI/xlm-roberta-base", "pooling": "mean"},
     "bgem3":  {"hf": "BAAI/bge-m3", "pooling": "cls"},
 }
-OLD_SEMANTIC = {"cos_mbert_old": "MBERT_cos_sim", "cos_xlm_old": "XLM_cos_sim"}
+# Original features from production_train_test (old MLP logits, mBERT, XLM-100)
+OLD_SEMANTIC = {"cos_mbert_old": "MBERT_cos_sim", "cos_xlm_old": "XLM_cos_sim", "dnn_old": "DNN_logits"}
 
 # Same truncation as the original notebooks (CLS + up to 3 subwords + SEP).
 MAX_TOKENS = 5
@@ -347,7 +348,7 @@ def run_old_semantic(pair: str, force: bool = False) -> None:
     """Copy the original mBERT / XLM-100 similarities (computed by the old notebook)
     from production_train_test. Rows are matched by position after checking that
     the word pairs are identical."""
-    if not force and has_column(pair, "cos_mbert_old"):
+    if not force and all(has_column(pair, c) for c in OLD_SEMANTIC):
         print(f"[old semantic] {pair}: already done, skipping")
         return
     frames = load_frames(pair)
