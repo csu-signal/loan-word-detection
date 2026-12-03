@@ -4,10 +4,18 @@ Replaces the per-pair loop of `get_logits_cos_sims_attention.ipynb` with two
 independent stages that write to a separate output folder (inputs are never
 overwritten):
 
-  Stage A  run_attention(pair)        -> column `DNN_logits`
-           Trains the AttentionPairModel (same architecture, seeds and
-           hyper-parameters as get_logits_cos_sims_attention.ipynb) once per
-           language pair on the alldata train split, then scores every split.
+  Stage A  --attention pair    run_attention(pair)          -> column `DNN_logits_pair`
+           One AttentionPairModel per language pair (original design). Loads
+           the saved per-pair model if available, trains only if missing.
+           --attention shared  run_attention_shared(pairs)  -> column `DNN_logits_shared`
+           ONE model trained on the pooled alldata-train rows of all pairs, so
+           logits are on the same scale across pairs (fixes the per-pair scale
+           problem that breaks zero-shot evaluation). Loads the saved shared
+           model if available, trains only if missing.
+           --attention both (default): both columns in the same CSVs, so the
+           two approaches can be compared directly.
+           (The paper-era MLP logits are available as `dnn_old`, copied from
+           production_train_test by the old-semantic stage.)
 
   Stage B  run_semantic(pair, key)    -> column `cos_<key>`
            Cosine similarity between loan_word and original_word under one
@@ -26,6 +34,7 @@ Output: Datasets/features/{pair}/{split}/{pair}-{part}_production_{split}.csv
 
 CLI examples (run from the notebooks/ folder, venv active):
   python feature_pipeline.py --pairs czech --stage attention
+  python feature_pipeline.py --pairs all --stage attention --attention shared
   python feature_pipeline.py --pairs all --stage semantic --models mmbert gte
   python feature_pipeline.py --pairs all --stage all
 """
@@ -50,6 +59,12 @@ IN_DIR = ROOT / "Datasets" / "train_test_split"
 OLD_DIR = ROOT / "Datasets" / "production_train_test"
 OUT_DIR = ROOT / "Datasets" / "features"
 MODEL_DIR = ROOT / "torch_models" / "attention"
+NOTEBOOK_SHARED_MODEL = ROOT / "models" / "attention_shared.pt"  # raw state_dict from the notebook
+
+# Logit column names (all coexist in the same CSVs for comparison).
+COL_PAIR = "DNN_logits_pair"      # per-pair attention models (original design)
+COL_SHARED = "DNN_logits_shared"  # one shared model for all pairs
+SHARED_MAXLEN_CAP = 32            # 99.9% of PanPhon sequences are <= 29 positions
 
 SPLITS = ["alldata", "realdist", "balanced"]
 PARTS = ["train", "test"]
@@ -106,13 +121,14 @@ def load_frames(pair: str) -> dict[tuple[str, str], pd.DataFrame]:
     for s in SPLITS:
         for p in PARTS:
             out = split_path(OUT_DIR, pair, s, p)
-            if out.exists():
-                frames[(s, p)] = _read(out)
-            else:
-                df = _read(split_path(IN_DIR, pair, s, p))
+            df = _read(out) if out.exists() else _read(split_path(IN_DIR, pair, s, p))
+            if not out.exists():
                 # some inputs were overwritten by an earlier run of the old notebook
                 df = df.drop(columns=["DNN_logits", "MBERT_cos_sim", "XLM_cos_sim"], errors="ignore")
-                frames[(s, p)] = df
+            # one-time migration: old per-pair column name -> DNN_logits_pair
+            if "DNN_logits" in df.columns and COL_PAIR not in df.columns:
+                df = df.rename(columns={"DNN_logits": COL_PAIR})
+            frames[(s, p)] = df
     return frames
 
 
@@ -253,38 +269,155 @@ def _logits(model, df, maxlen, batch=4096) -> np.ndarray:
 
 
 def run_attention(pair: str, force: bool = False) -> None:
-    if not force and has_column(pair, "DNN_logits"):
-        print(f"[attention] {pair}: already done, skipping (force=True to redo)")
+    """Per-pair attention model (original design) -> column DNN_logits_pair."""
+    if not force and has_column(pair, COL_PAIR):
+        print(f"[attention:pair] {pair}: already done, skipping (force=True to redo)")
         return
     t0 = time.time()
     frames = load_frames(pair)
-    tr, te = frames[("alldata", "train")], frames[("alldata", "test")]
+    model_path = MODEL_DIR / f"{pair}.pt"
+    if model_path.exists():
+        ck = torch.load(model_path, map_location="cpu")
+        maxlen = tuple(ck["maxlen"])
+        feat_dim = ck["state_dict"]["loan_emb.weight"].shape[1]
+        model = AttentionPairModel(feat_dim=feat_dim).to(DEVICE)
+        model.load_state_dict(ck["state_dict"])
+        model.eval()
+        print(f"[attention:pair] {pair}: loaded {model_path.name}, maxlen={maxlen}")
+    else:
+        tr, te = frames[("alldata", "train")], frames[("alldata", "test")]
 
-    # pair-specific max lengths from the alldata split (as in the original notebook)
-    lens = lambda col: max(len(s) for s in _sequences(pd.concat([tr[col], te[col]])))
-    maxlen = (lens("loan_word_epitran"), lens("original_word_epitran"))
+        # pair-specific max lengths from the alldata split (as in the original notebook)
+        lens = lambda col: max(len(s) for s in _sequences(pd.concat([tr[col], te[col]])))
+        maxlen = (lens("loan_word_epitran"), lens("original_word_epitran"))
 
-    y = tr["label_bin"].values
-    idx_tr, idx_va = train_test_split(np.arange(len(tr)), test_size=0.2, random_state=1, stratify=y)
-    to_y = lambda idx: torch.tensor(y[idx], dtype=torch.float32, device=DEVICE)
-    train = (*_tensors(tr.iloc[idx_tr], maxlen), to_y(idx_tr))
-    val = (*_tensors(tr.iloc[idx_va], maxlen), to_y(idx_va))
+        y = tr["label_bin"].values
+        idx_tr, idx_va = train_test_split(np.arange(len(tr)), test_size=0.2, random_state=1, stratify=y)
+        to_y = lambda idx: torch.tensor(y[idx], dtype=torch.float32, device=DEVICE)
+        train = (*_tensors(tr.iloc[idx_tr], maxlen), to_y(idx_tr))
+        val = (*_tensors(tr.iloc[idx_va], maxlen), to_y(idx_va))
+
+        torch.manual_seed(666)
+        np.random.seed(666)
+        model = AttentionPairModel(feat_dim=train[0].shape[-1]).to(DEVICE)
+        print(f"[attention:pair] {pair}: training on {len(idx_tr)} rows (val {len(idx_va)}), maxlen={maxlen}, device={DEVICE}")
+        history = model.fit(train, val)
+        MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        torch.save({"state_dict": model.state_dict(), "maxlen": maxlen}, model_path)
+        with open(MODEL_DIR / f"{pair}-history.json", "w") as fh:
+            json.dump(history, fh)
+        print(f"[attention:pair] {pair}: trained, best val loss {min(history['val_loss']):.4f}")
+
+    for key, df in frames.items():
+        df[COL_PAIR] = _logits(model, df, maxlen)
+    save_frames(pair, frames)
+    print(f"[attention:pair] {pair}: done in {time.time() - t0:.0f}s")
+
+
+# ------------------------------------------- stage A2: shared attention (all pairs)
+
+def _pad_cpu(seqs: list[np.ndarray], t_max: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Like _pad but stays on CPU (for building the pooled training tensors)."""
+    dim = seqs[0].shape[1]
+    x = np.zeros((len(seqs), t_max, dim), dtype=np.float32)
+    m = np.zeros((len(seqs), t_max), dtype=np.float32)
+    for i, s in enumerate(seqs):
+        t = max(1, min(len(s), t_max))
+        x[i, :t] = s[:t]
+        m[i, :t] = 1.0
+    return torch.from_numpy(x), torch.from_numpy(m)
+
+
+def _train_shared_model(pair_list: list[str]) -> AttentionPairModel:
+    """One model on the pooled alldata-train rows of all pairs (notebook Phase 1)."""
+    dim = len(_feature_table().word_to_vector_list("a", numeric=True)[0])
+    chunks, ys = [], []
+    for pair in pair_list:
+        frames = load_frames(pair)
+        tr = frames[("alldata", "train")]
+        loan, lm = _pad_cpu(_sequences(tr["loan_word_epitran"]), SHARED_MAXLEN_CAP)
+        orig, om = _pad_cpu(_sequences(tr["original_word_epitran"]), SHARED_MAXLEN_CAP)
+        chunks.append((loan, orig, lm, om))
+        ys.append(tr["label_bin"].values)
+    loan_all = torch.cat([c[0] for c in chunks], 0)
+    orig_all = torch.cat([c[1] for c in chunks], 0)
+    lm_all = torch.cat([c[2] for c in chunks], 0)
+    om_all = torch.cat([c[3] for c in chunks], 0)
+    del chunks
+    y_all = np.concatenate(ys)
+    balance = {int(k): int(v) for k, v in pd.Series(y_all).value_counts().items()}
+    print(f"[attention:shared] pooled {len(loan_all)} rows from {len(pair_list)} pairs, balance={balance}")
+
+    idx_tr, idx_va = train_test_split(np.arange(len(loan_all)), test_size=0.2,
+                                      random_state=1, stratify=y_all)
+    dev = lambda t: t.to(DEVICE)
+    train = (dev(loan_all[idx_tr]), dev(orig_all[idx_tr]), dev(lm_all[idx_tr]), dev(om_all[idx_tr]),
+             torch.tensor(y_all[idx_tr], dtype=torch.float32, device=DEVICE))
+    val = (dev(loan_all[idx_va]), dev(orig_all[idx_va]), dev(lm_all[idx_va]), dev(om_all[idx_va]),
+           torch.tensor(y_all[idx_va], dtype=torch.float32, device=DEVICE))
+    del loan_all, orig_all, lm_all, om_all
 
     torch.manual_seed(666)
     np.random.seed(666)
-    model = AttentionPairModel(feat_dim=train[0].shape[-1]).to(DEVICE)
-    print(f"[attention] {pair}: training on {len(idx_tr)} rows (val {len(idx_va)}), maxlen={maxlen}, device={DEVICE}")
+    model = AttentionPairModel(feat_dim=dim).to(DEVICE)
     history = model.fit(train, val)
-
-    for key, df in frames.items():
-        df["DNN_logits"] = _logits(model, df, maxlen)
-    save_frames(pair, frames)
-
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    torch.save({"state_dict": model.state_dict(), "maxlen": maxlen}, MODEL_DIR / f"{pair}.pt")
-    with open(MODEL_DIR / f"{pair}-history.json", "w") as fh:
+    with open(MODEL_DIR / "shared-history.json", "w") as fh:
         json.dump(history, fh)
-    print(f"[attention] {pair}: done in {time.time() - t0:.0f}s, best val loss {min(history['val_loss']):.4f}")
+    print(f"[attention:shared] trained, best val loss {min(history['val_loss']):.4f}")
+    return model
+
+
+def _load_or_train_shared(pair_list: list[str]) -> tuple[AttentionPairModel, int, list | None]:
+    """Returns (model, maxlen, trained_pairs); trained_pairs=None = trained elsewhere (notebook)."""
+    ck_path = MODEL_DIR / "shared.pt"
+    ck = None
+    if ck_path.exists():
+        ck = torch.load(ck_path, map_location="cpu")
+        # trained_pairs=None means the model was trained elsewhere (notebook) - trust it
+        if ck.get("pairs") is not None and sorted(ck["pairs"]) != sorted(pair_list):
+            print(f"[attention:shared] {ck_path.name} was trained on a different pair set -> retraining")
+            ck = None
+    if ck is not None:
+        trained = ck.get("pairs")
+        model = AttentionPairModel(feat_dim=ck["state_dict"]["loan_emb.weight"].shape[1]).to(DEVICE)
+        model.load_state_dict(ck["state_dict"])
+        model.eval()
+        n = "unknown (notebook)" if trained is None else str(len(trained))
+        print(f"[attention:shared] loaded {ck_path.name} (trained on {n} pairs)")
+        return model, int(ck["maxlen"]), trained
+    if NOTEBOOK_SHARED_MODEL.exists():
+        state = torch.load(NOTEBOOK_SHARED_MODEL, map_location="cpu")
+        print(f"[attention:shared] NOTE: using raw notebook model {NOTEBOOK_SHARED_MODEL.name} "
+              f"(no metadata - assuming it was trained on the full pair set)")
+        model = AttentionPairModel(feat_dim=state["loan_emb.weight"].shape[1]).to(DEVICE)
+        model.load_state_dict(state)
+        model.eval()
+        return model, SHARED_MAXLEN_CAP, None
+    return _train_shared_model(pair_list), SHARED_MAXLEN_CAP, list(pair_list)
+
+
+def run_attention_shared(pair_list: list[str], force: bool = False) -> None:
+    """One shared attention model for all pairs -> column DNN_logits_shared."""
+    if not force and all(has_column(p, COL_SHARED) for p in pair_list):
+        ck_path = MODEL_DIR / "shared.pt"
+        if ck_path.exists():
+            ck = torch.load(ck_path, map_location="cpu")
+            if ck.get("pairs") is None or sorted(ck["pairs"]) == sorted(pair_list):
+                print(f"[attention:shared] all pairs already done, skipping (force=True to redo)")
+                return
+    t0 = time.time()
+    model, maxlen, trained_pairs = _load_or_train_shared(pair_list)
+    for pair in pair_list:
+        frames = load_frames(pair)
+        for (s, p), df in frames.items():
+            df[COL_SHARED] = _logits(model, df, (maxlen, maxlen))
+        save_frames(pair, frames)
+        print(f"[attention:shared] {pair}: done")
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    torch.save({"state_dict": model.state_dict(), "maxlen": maxlen, "pairs": trained_pairs},
+               MODEL_DIR / "shared.pt")
+    print(f"[attention:shared] total {time.time() - t0:.0f}s, checkpoint -> {MODEL_DIR.name}/shared.pt")
 
 
 # --------------------------------------------------------- stage B: semantic
@@ -367,13 +500,17 @@ def run_old_semantic(pair: str, force: bool = False) -> None:
 
 # ------------------------------------------------------------------- driver
 
-def run(pairs="czech", stage="all", models=("mmbert", "gte"), old=True, force=False) -> None:
+def run(pairs="czech", stage="all", models=("mmbert", "gte"), old=True, force=False,
+        attention="both") -> None:
     pair_list = load_pairs(pairs) if isinstance(pairs, str) else list(pairs)
     random.seed(7)
     t0 = time.time()
     if stage in ("attention", "all"):
-        for pair in pair_list:
-            run_attention(pair, force)
+        if attention in ("pair", "both"):
+            for pair in pair_list:
+                run_attention(pair, force)
+        if attention in ("shared", "both"):
+            run_attention_shared(pair_list, force)
     if stage in ("semantic", "all"):
         if old:
             for pair in pair_list:
@@ -388,8 +525,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pairs", default="czech", help="czech | original | all | Pair-A,Pair-B")
     ap.add_argument("--stage", default="all", choices=["attention", "semantic", "all"])
+    ap.add_argument("--attention", default="both", choices=["pair", "shared", "both"],
+                    help="which attention logits to (re)compute; 'both' keeps both columns for comparison")
     ap.add_argument("--models", nargs="+", default=["mmbert", "gte"], choices=list(SEMANTIC_MODELS))
     ap.add_argument("--no-old", action="store_true", help="skip copying the original mBERT/XLM values")
     ap.add_argument("--force", action="store_true", help="recompute columns that already exist")
     a = ap.parse_args()
-    run(a.pairs, a.stage, a.models, not a.no_old, a.force)
+    run(a.pairs, a.stage, a.models, not a.no_old, a.force, a.attention)

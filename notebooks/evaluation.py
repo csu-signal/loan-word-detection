@@ -54,27 +54,34 @@ FEATURE_SETS = {
     "paper":           PHON + ["dnn_old", "cos_mbert_old", "cos_xlm_old"],
     # ablations without semantics
     "phon":            PHON,
-    "attn":            PHON + ["DNN_logits"],
-    # stage 1: attention logits, old semantics
-    "attn+old":        PHON + ["DNN_logits", "cos_mbert_old", "cos_xlm_old"],
-    # stage 2: current encoders (krstff)
-    "attn+mmbert_gte": PHON + ["DNN_logits", "cos_mmbert", "cos_gte"],
-    # stage 3: single encoders and the best combination
-    "attn+gte":        PHON + ["DNN_logits", "cos_gte"],
-    "attn+xlmr":       PHON + ["DNN_logits", "cos_xlmr"],
-    "attn+bgem3":      PHON + ["DNN_logits", "cos_bgem3"],
-    "attn+gte_bgem3":  PHON + ["DNN_logits", "cos_gte", "cos_bgem3"],
+    # per-pair attention logits (one model per pair -> different scales per pair)
+    "attn":            PHON + ["DNN_logits_pair"],
+    "attn+old":        PHON + ["DNN_logits_pair", "cos_mbert_old", "cos_xlm_old"],
+    "attn+mmbert_gte": PHON + ["DNN_logits_pair", "cos_mmbert", "cos_gte"],
+    "attn+gte":        PHON + ["DNN_logits_pair", "cos_gte"],
+    "attn+xlmr":       PHON + ["DNN_logits_pair", "cos_xlmr"],
+    "attn+bgem3":      PHON + ["DNN_logits_pair", "cos_bgem3"],
+    "attn+gte_bgem3":  PHON + ["DNN_logits_pair", "cos_gte", "cos_bgem3"],
+    # shared attention logits (ONE model for all pairs -> common scale, no
+    # z-scoring needed; this is the fix for the per-pair scale problem)
+    "attn_shared":            PHON + ["DNN_logits_shared"],
+    "attn_shared+old":        PHON + ["DNN_logits_shared", "cos_mbert_old", "cos_xlm_old"],
+    "attn_shared+mmbert_gte": PHON + ["DNN_logits_shared", "cos_mmbert", "cos_gte"],
+    "attn_shared+gte":        PHON + ["DNN_logits_shared", "cos_gte"],
+    "attn_shared+gte_bgem3":  PHON + ["DNN_logits_shared", "cos_gte", "cos_bgem3"],
 }
 
-# Each language pair has its own alignment network, so raw logits are on different
-# scales per pair (Czech loans get much lower logits than loans of the other pairs).
-# The *_z variants use logits z-scored within each pair (mean/std of that pair's
-# alldata train split, no labels used) - see add_zscored_logits().
-Z_COLUMNS = {"DNN_logits": "DNN_z", "dnn_old": "dnn_old_z"}
+# Per-pair models have different logit scales per pair (Czech loans get much
+# lower logits than loans of the other pairs), so the *_z variants use logits
+# z-scored within each pair (mean/std of that pair's alldata train split, no
+# labels used) - see add_zscored_logits(). The shared logits are already on a
+# common scale, so no z-variants are generated for attn_shared* sets.
+Z_COLUMNS = {"DNN_logits_pair": "DNN_z", "dnn_old": "dnn_old_z"}
 FEATURE_SETS.update({
     name.replace("attn", "attn_z") if name.startswith("attn") else f"{name}_z":
         [Z_COLUMNS.get(c, c) for c in cols]
-    for name, cols in list(FEATURE_SETS.items()) if name != "phon"
+    for name, cols in list(FEATURE_SETS.items())
+    if name != "phon" and not name.startswith("attn_shared")
 })
 
 SETTINGS = ["zero_shot", "retrained", "czech_only"]
