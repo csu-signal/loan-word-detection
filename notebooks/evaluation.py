@@ -68,6 +68,8 @@ FEATURE_SETS = {
     "attn_shared+old":        PHON + ["DNN_logits_shared", "cos_mbert_old", "cos_xlm_old"],
     "attn_shared+mmbert_gte": PHON + ["DNN_logits_shared", "cos_mmbert", "cos_gte"],
     "attn_shared+gte":        PHON + ["DNN_logits_shared", "cos_gte"],
+    "attn_shared+xlmr":       PHON + ["DNN_logits_shared", "cos_xlmr"],
+    "attn_shared+bgem3":      PHON + ["DNN_logits_shared", "cos_bgem3"],
     "attn_shared+gte_bgem3":  PHON + ["DNN_logits_shared", "cos_gte", "cos_bgem3"],
 }
 
